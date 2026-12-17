@@ -8,6 +8,10 @@ MIN_VALUE = 0
 MAX_REG_5BIT = (1 << 5) - 1
 MAX_REG_19BIT = (1 << 19) - 1
 MAX_CONST_32BIT = (1 << 32) - 1
+COMMAND_BYTES = 6
+OPCODE_BITS = 3
+OPCODE_SHIFT = 0
+B_SHIFT = 3
 
 
 @dataclass(frozen=True)
@@ -17,24 +21,37 @@ class CommandSpec:
     opcode: int
     operands: Tuple[str, ...]
     limits: Dict[str, int]
-    has_d: bool = False
+    shifts: Dict[str, int]
 
 
 COMMAND_SPECS: Dict[str, CommandSpec] = {
     "load_const": CommandSpec(
-        5, ("B", "C"), {"B": MAX_REG_5BIT, "C": MAX_CONST_32BIT}
+        opcode=5,
+        operands=("B", "C"),
+        limits={"B": MAX_REG_5BIT, "C": MAX_CONST_32BIT},
+        shifts={"B": 3, "C": 8},
     ),
     "read_mem": CommandSpec(
-        2, ("B", "C"), {"B": MAX_REG_19BIT, "C": MAX_REG_5BIT}
+        opcode=2,
+        operands=("B", "C"),
+        limits={"B": MAX_REG_19BIT, "C": MAX_REG_5BIT},
+        shifts={"B": 3, "C": 22},
     ),
     "write_mem": CommandSpec(
-        1, ("B", "C"), {"B": MAX_REG_19BIT, "C": MAX_REG_5BIT}
+        opcode=1,
+        operands=("B", "C"),
+        limits={"B": MAX_REG_19BIT, "C": MAX_REG_5BIT},
+        shifts={"B": 3, "C": 22},
     ),
     "rshift": CommandSpec(
-        4,
-        ("B", "C", "D"),
-        {"B": MAX_REG_5BIT, "C": MAX_REG_5BIT, "D": MAX_REG_19BIT},
-        has_d=True,
+        opcode=4,
+        operands=("B", "C", "D"),
+        limits={
+            "B": MAX_REG_5BIT,
+            "C": MAX_REG_5BIT,
+            "D": MAX_REG_19BIT,
+        },
+        shifts={"B": 3, "C": 8, "D": 13},
     ),
 }
 
@@ -83,7 +100,7 @@ def build_command(
     spec = COMMAND_SPECS[mnemonic]
     fields: Dict[str, Any] = {"A": spec.opcode, "B": values["B"]}
     fields["C"] = values["C"]
-    if spec.has_d:
+    if "D" in values:
         fields["D"] = values["D"]
     return {"mnemonic": mnemonic, "fields": fields}
 
@@ -103,14 +120,26 @@ def assemble_text(source: str) -> List[Dict[str, Any]]:
     return commands
 
 
-def format_intermediate(commands: List[Dict[str, Any]]) -> str:
-    """Format intermediate representation as A=.., B=.., C=..[ , D=..]."""
-    lines: List[str] = []
-    for command in commands:
-        fields = command["fields"]
-        names = ("A", "B", "C", "D") if "D" in fields else ("A", "B", "C")
-        lines.append(", ".join(f"{n}={fields[n]}" for n in names))
-    return "\n".join(lines)
+def encode_command(command: Dict[str, Any]) -> bytes:
+    """Encode one intermediate command into 6 machine bytes."""
+    mnemonic = command["mnemonic"]
+    fields = command["fields"]
+    spec = COMMAND_SPECS[mnemonic]
+    value = fields["A"] << OPCODE_SHIFT
+    for name in spec.operands:
+        value |= fields[name] << spec.shifts[name]
+    return value.to_bytes(COMMAND_BYTES, "little")
+
+
+def encode_program(commands: List[Dict[str, Any]]) -> bytes:
+    """Encode list of intermediate commands into binary blob."""
+    chunks = [encode_command(cmd) for cmd in commands]
+    return b"".join(chunks)
+
+
+def format_bytes(data: bytes) -> str:
+    """Format binary data as comma-separated hex bytes."""
+    return ", ".join(f"0x{byte:02X}" for byte in data)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -119,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("input_path", help="Source assembly file")
     parser.add_argument("output_path", help="Binary output file")
     parser.add_argument(
-        "--test", action="store_true", help="Print intermediate form"
+        "--test", action="store_true", help="Print machine bytes"
     )
     return parser
 
@@ -128,9 +157,12 @@ def run(args: argparse.Namespace) -> int:
     """Execute assembler workflow."""
     source_text = Path(args.input_path).read_text(encoding="utf-8")
     commands = assemble_text(source_text)
+    binary = encode_program(commands)
+    Path(args.output_path).write_bytes(binary)
     if args.test:
-        print(format_intermediate(commands))
-    Path(args.output_path).write_bytes(b"")
+        for command in commands:
+            print(format_bytes(encode_command(command)))
+    print(f"Размер двоичного файла: {len(binary)} байт")
     return 0
 
 
